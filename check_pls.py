@@ -36,6 +36,7 @@ class Finding:
     code: str
     location: str
     message: str
+    line: int | None = None
 
 
 @dataclass
@@ -46,8 +47,9 @@ class Report:
     phonemes: int = 0
     findings: list[Finding] = field(default_factory=list)
 
-    def add(self, level: str, code: str, location: str, message: str) -> None:
-        self.findings.append(Finding(level, code, location, message))
+    def add(self, level: str, code: str, location: str, message: str, *,
+            line: int | None = None) -> None:
+        self.findings.append(Finding(level, code, location, message, line))
 
     @property
     def errors(self) -> int:
@@ -62,13 +64,16 @@ class Report:
             "lexemes": self.lexemes, "graphemes": self.graphemes,
             "aliases": self.aliases, "phonemes": self.phonemes,
             "errors": self.errors, "warnings": self.warnings,
-            "findings": [asdict(f) for f in self.findings],
+            "findings": [{k: v for k, v in asdict(f).items() if v is not None}
+                         for f in self.findings],
         }, ensure_ascii=False, indent=2)
 
     def to_text(self) -> str:
         lines = ["Pronunciation dictionary check"]
         lines.extend(
-            f"{f.level} {f.code} [{f.location}]: {f.message}" for f in self.findings
+            f"{f.level} {f.code} [{f.location}"
+            + (f", line {f.line}" if f.line is not None else "")
+            + f"]: {f.message}" for f in self.findings
         )
         lines.append(
             f"Lexemes: {self.lexemes} | Graphemes: {self.graphemes} | "
@@ -78,12 +83,13 @@ class Report:
         return "\n".join(lines)
 
 
-def parse_safely(data: bytes) -> ET.Element:
+def parse_safely(data: bytes, *, lines: dict[ET.Element, int] | None = None) -> ET.Element:
     """Reject DTD/entity declarations in any XML encoding before building a tree."""
     if len(data) > MAX_BYTES:
         raise InputError("File exceeds the 2 MiB input limit.")
     parser = expat.ParserCreate()
     depth = total = 0
+    positions: list[int] = []
 
     def reject(*_args: object) -> None:
         raise InputError("DTD and custom entity declarations are not allowed.")
@@ -94,6 +100,8 @@ def parse_safely(data: bytes) -> ET.Element:
         total += 1
         if depth > MAX_DEPTH or total > MAX_ELEMENTS:
             raise InputError("XML exceeds the depth or element-count limit.")
+        if lines is not None:
+            positions.append(parser.CurrentLineNumber)
 
     def end(_name: str) -> None:
         nonlocal depth
@@ -109,7 +117,13 @@ def parse_safely(data: bytes) -> ET.Element:
         parser.Parse(data, True)
         # The byte buffer is immutable: no second filesystem read and no TOCTOU
         # gap between the preflight and ElementTree parse.
-        return ET.fromstring(data)
+        root = ET.fromstring(data)
+        if lines is not None:
+            # Both parsers visit elements in source order, excluding comments
+            # and processing instructions. Use the opening tag line, including
+            # for multiline tags and non-UTF-8 encodings.
+            lines.update(zip(root.iter(), positions, strict=True))
+        return root
     except (expat.ExpatError, ET.ParseError, LookupError, ValueError) as exc:
         # Don't echo potentially confidential dictionary content or paths.
         raise InputError("Malformed or unsupported XML encoding.") from exc
@@ -125,40 +139,42 @@ def read_dictionary(path: Path) -> bytes:
         raise InputError("Could not read the specified dictionary.") from exc
 
 
-def leaf_text(element: ET.Element, report: Report, where: str) -> str | None:
+def leaf_text(element: ET.Element, report: Report, where: str, *,
+              line: int | None = None) -> str | None:
     if len(element):
-        report.add("ERROR", "NESTED_RULE_TEXT", where, "Rule text must not contain child elements.")
+        report.add("ERROR", "NESTED_RULE_TEXT", where, "Rule text must not contain child elements.", line=line)
         return None
     value = element.text or ""
     if not value.strip():
-        report.add("ERROR", "EMPTY_RULE_TEXT", where, "Supply non-empty rule text.")
+        report.add("ERROR", "EMPTY_RULE_TEXT", where, "Supply non-empty rule text.", line=line)
         return None
     if value != value.strip():
-        report.add("WARNING", "EDGE_WHITESPACE", where, "Leading/trailing whitespace may affect matching.")
+        report.add("WARNING", "EDGE_WHITESPACE", where, "Leading/trailing whitespace may affect matching.", line=line)
     return value
 
 
-def check(data: bytes, model: str | None = None) -> Report:
-    root = parse_safely(data)
+def check(data: bytes, model: str | None = None, *, source_lines: bool = False) -> Report:
+    lines: dict[ET.Element, int] = {}
+    root = parse_safely(data, lines=lines if source_lines else None)
     report = Report()
     if root.tag != tag("lexicon"):
-        report.add("ERROR", "ROOT", "lexicon", "Expected a PLS lexicon in the standard namespace.")
+        report.add("ERROR", "ROOT", "lexicon", "Expected a PLS lexicon in the standard namespace.", line=lines.get(root))
         return report
     if root.get("version") != "1.0":
-        report.add("ERROR", "VERSION", "lexicon", "Expected PLS version 1.0.")
+        report.add("ERROR", "VERSION", "lexicon", "Expected PLS version 1.0.", line=lines.get(root))
     if not root.get(XML_LANG, "").strip():
-        report.add("WARNING", "MISSING_LANGUAGE", "lexicon", "Declare xml:lang for the intended language.")
+        report.add("WARNING", "MISSING_LANGUAGE", "lexicon", "Declare xml:lang for the intended language.", line=lines.get(root))
     alphabet = root.get("alphabet")
     if alphabet is None:
-        report.add("WARNING", "MISSING_ALPHABET", "lexicon", "Declare ipa or cmu-arpabet, as appropriate.")
+        report.add("WARNING", "MISSING_ALPHABET", "lexicon", "Declare ipa or cmu-arpabet, as appropriate.", line=lines.get(root))
     elif alphabet not in KNOWN_ALPHABETS:
-        report.add("WARNING", "ALPHABET", "lexicon", "Alphabet is outside this checker's documented formats.")
+        report.add("WARNING", "ALPHABET", "lexicon", "Alphabet is outside this checker's documented formats.", line=lines.get(root))
 
     # Exact string comparisons preserve matching case and distinguish case variants.
     seen: dict[str, str] = {}
     for child in root:
         if child.tag != tag("lexeme"):
-            report.add("WARNING", "OTHER_LEXICON_ELEMENT", "lexicon", "A non-lexeme element was not inspected.")
+            report.add("WARNING", "OTHER_LEXICON_ELEMENT", "lexicon", "A non-lexeme element was not inspected.", line=lines.get(child))
             continue
         report.lexemes += 1
         loc = f"lexeme {report.lexemes}"
@@ -177,43 +193,43 @@ def check(data: bytes, model: str | None = None) -> Report:
                     report.phonemes += 1
                 replacements.append((element, f"{loc}, replacement {len(replacements)+1}", name))
             else:
-                report.add("WARNING", "OTHER_LEXEME_ELEMENT", loc, "An extra rule element was not inspected.")
+                report.add("WARNING", "OTHER_LEXEME_ELEMENT", loc, "An extra rule element was not inspected.", line=lines.get(element))
         if not graphemes:
-            report.add("ERROR", "NO_GRAPHEME", loc, "Supply at least one grapheme.")
+            report.add("ERROR", "NO_GRAPHEME", loc, "Supply at least one grapheme.", line=lines.get(child))
         if not replacements:
-            report.add("ERROR", "NO_REPLACEMENT", loc, "Supply an alias or phoneme replacement.")
+            report.add("ERROR", "NO_REPLACEMENT", loc, "Supply an alias or phoneme replacement.", line=lines.get(child))
         if len(graphemes) > 1:
-            report.add("WARNING", "MULTIPLE_GRAPHEMES", loc, "Multiple graphemes: consider explicit separate rules for clarity.")
+            report.add("WARNING", "MULTIPLE_GRAPHEMES", loc, "Multiple graphemes: consider explicit separate rules for clarity.", line=lines.get(child))
         if len(replacements) > 1:
-            report.add("WARNING", "MULTIPLE_REPLACEMENTS", loc, "Multiple pronunciations: verify first-match behavior.")
+            report.add("WARNING", "MULTIPLE_REPLACEMENTS", loc, "Multiple pronunciations: verify first-match behavior.", line=lines.get(child))
         for element, field_loc in graphemes:
-            val = leaf_text(element, report, field_loc)
+            val = leaf_text(element, report, field_loc, line=lines.get(element))
             if val is None:
                 continue
             if val in seen:
                 report.add("WARNING", "DUPLICATE_GRAPHEME", field_loc,
-                           f"Exact grapheme already occurs at {seen[val]}; review first-match behavior.")
+                           f"Exact grapheme already occurs at {seen[val]}; review first-match behavior.", line=lines.get(element))
             else:
                 seen[val] = field_loc
         for element, field_loc, name in replacements:
-            val = leaf_text(element, report, field_loc)
+            val = leaf_text(element, report, field_loc, line=lines.get(element))
             if name != "phoneme" or val is None:
                 continue
             # PLS supports per-phoneme alphabet override; unknown values receive
             # a warning rather than a false provider guarantee.
             effective = element.get("alphabet", alphabet)
             if effective not in KNOWN_ALPHABETS:
-                report.add("WARNING", "PHONEME_ALPHABET", field_loc, "Phoneme has no recognized alphabet.")
+                report.add("WARNING", "PHONEME_ALPHABET", field_loc, "Phoneme has no recognized alphabet.", line=lines.get(element))
             elif effective == "cmu-arpabet" and not all(
                 re.fullmatch(r"[A-Z]+[012]?", token) for token in val.split()
             ):
                 report.add("WARNING", "CMU_TOKEN_SHAPE", field_loc,
-                           "Expected uppercase letter tokens with optional stress digits 0, 1 or 2 (heuristic).")
+                           "Expected uppercase letter tokens with optional stress digits 0, 1 or 2 (heuristic).", line=lines.get(element))
     if report.lexemes == 0:
-        report.add("ERROR", "NO_LEXEMES", "lexicon", "Supply at least one lexeme.")
+        report.add("ERROR", "NO_LEXEMES", "lexicon", "Supply at least one lexeme.", line=lines.get(root))
     if report.phonemes and model and model not in DOCUMENTED_PHONEME_MODELS:
         report.add("WARNING", "MODEL_SUPPORT", "lexicon",
-                   "Model is not in the guide's documented phoneme list; verify current support or consider aliases.")
+                   "Model is not in the guide's documented phoneme list; verify current support or consider aliases.", line=lines.get(root))
     return report
 
 
@@ -223,9 +239,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="Optional model ID to compare against the documented phoneme list.")
     parser.add_argument("--json", action="store_true", help="Write structured findings to stdout.")
     parser.add_argument("--strict", action="store_true", help="Exit 1 if there are warnings as well as errors.")
+    parser.add_argument("--source-lines", action="store_true", help="Include one-based source lines for inspected XML elements.")
     args = parser.parse_args(argv)
     try:
-        report = check(read_dictionary(args.dictionary), model=args.model)
+        report = check(read_dictionary(args.dictionary), model=args.model, source_lines=args.source_lines)
     except InputError as exc:
         report = Report()
         report.add("ERROR", "INPUT", "input", str(exc))

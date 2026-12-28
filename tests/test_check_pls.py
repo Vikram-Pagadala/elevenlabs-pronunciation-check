@@ -125,6 +125,59 @@ class ValidatorTests(unittest.TestCase):
         self.assertNotIn(secret, report.to_json())
         self.assertNotIn(secret, report.to_text())
 
+    def test_optional_source_lines_follow_elements(self):
+        raw = f"""<?xml version="1.0"?>
+<!-- synthetic comment -->
+<lexicon xmlns="{NS}" version="2" alphabet="cmu-arpabet" xml:lang="en">
+  <meta>
+    <nested/>
+  </meta>
+  <lexeme>
+    <grapheme>synthetic-private-term</grapheme>
+    <alias>synthetic-private-rule</alias>
+  </lexeme>
+  <?sample ignored?>
+  <lexeme>
+    <grapheme
+      >synthetic-private-term</grapheme>
+    <phoneme>secret-phoneme</phoneme>
+    <other/>
+  </lexeme>
+  <lexeme/>
+</lexicon>""".encode()
+        plain = check(raw)
+        report = check(raw, source_lines=True)
+        expected = {
+            "VERSION": 3, "OTHER_LEXICON_ELEMENT": 4, "OTHER_LEXEME_ELEMENT": 16,
+            "DUPLICATE_GRAPHEME": 13, "CMU_TOKEN_SHAPE": 15,
+            "NO_GRAPHEME": 18, "NO_REPLACEMENT": 18,
+        }
+        findings = json.loads(report.to_json())["findings"]
+        self.assertEqual({item["code"]: item["line"] for item in findings}, expected)
+        self.assertIn("[lexeme 2, grapheme 1, line 13]", report.to_text())
+        for item in findings:
+            item.pop("line")
+        self.assertEqual(findings, json.loads(plain.to_json())["findings"])
+        self.assertNotIn("line", json.loads(plain.to_json())["findings"][0])
+        self.assertNotIn(", line ", plain.to_text())
+        for secret in ("synthetic-private-term", "synthetic-private-rule", "secret-phoneme"):
+            self.assertNotIn(secret, report.to_text())
+            self.assertNotIn(secret, report.to_json())
+
+    def test_source_lines_utf16_crlf(self):
+        xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n' + f'<lexicon xmlns="{NS}" version="1.0" alphabet="ipa" xml:lang="en">\r\n' + (
+            '<lexeme>\r\n<grapheme>hidden-example</grapheme>\r\n<alias/>\r\n'
+            '</lexeme>\r\n</lexicon>')
+        report = check(xml.encode("utf-16"), source_lines=True)
+        finding = json.loads(report.to_json())["findings"][0]
+        self.assertEqual((finding["code"], finding["line"]), ("EMPTY_RULE_TEXT", 5))
+        self.assertNotIn("hidden-example", report.to_json())
+
+    def test_source_lines_do_not_weaken_xml_safety(self):
+        raw = '<!DOCTYPE lexicon [<!ENTITY x "private">]><lexicon>&x;</lexicon>'
+        with self.assertRaisesRegex(InputError, "DTD"):
+            check(raw.encode("utf-16"), source_lines=True)
+
 
 class CLITests(unittest.TestCase):
     def run_cli(self, *args):
@@ -141,6 +194,16 @@ class CLITests(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("Errors: 0 | Warnings: 2", p.stdout)
         self.assertEqual(self.run_cli(ROOT/"examples/review.pls").returncode, 0)
+
+    def test_optional_source_lines_cli(self):
+        path = ROOT / "examples/review.pls"
+        p = self.run_cli(path, "--strict", "--json", "--source-lines")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        findings = json.loads(p.stdout)["findings"]
+        self.assertEqual([f["line"] for f in findings], [4, 5])
+        text = self.run_cli(path, "--source-lines")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn(", line 4]", text.stdout)
 
     def test_missing_file_structured_error(self):
         p = self.run_cli(ROOT/"examples/absent.pls", "--json")
@@ -160,9 +223,13 @@ class CLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.pls"
             path.write_text("<oops")
-            p = self.run_cli(path, "--json")
-            self.assertEqual(p.returncode, 2)
-            self.assertEqual(json.loads(p.stdout)["errors"], 1)
+            for options in ((), ("--source-lines",)):
+                with self.subTest(options=options):
+                    p = self.run_cli(path, "--json", *options)
+                    self.assertEqual(p.returncode, 2)
+                    report = json.loads(p.stdout)
+                    self.assertEqual(report["errors"], 1)
+                    self.assertNotIn("line", report["findings"][0])
 
 
 if __name__ == "__main__":
