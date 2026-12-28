@@ -42,7 +42,13 @@ Use your own dictionary and produce a machine-readable report:
 python check_pls.py path/to/dictionary.pls --strict --json > report.json
 ```
 
-The checker does not modify the dictionary. Reporting identifies a lexeme and field by ordinal, never the actual pronunciation or grapheme string.
+The checker does not modify the dictionary. Reporting identifies a lexeme and field by ordinal, never the actual pronunciation or grapheme string. Add `--source-lines` to include the one-based line where each finding's XML opening tag begins:
+
+```sh
+python check_pls.py examples/review.pls --strict --source-lines --json
+```
+
+Text reports append the line to the location, and JSON findings gain an integer `line` field. The existing ordinal and diagnostic messages remain unchanged. Root-level findings identify the lexicon opening tag (or the unexpected child element for `OTHER_LEXICON_ELEMENT`); rule and field findings identify the relevant opening tag, including multiline tags. These positions also work for UTF-16 input. Input errors before successful XML parsing have no source line. The default output is unchanged, and no rule text is exposed.
 
 ## What it checks
 
